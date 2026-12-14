@@ -133,6 +133,7 @@ export default {
  */
 async function runMonitor(env) {
     const notifyLog = [];
+    const snapshot = [];
     try {
         let edges = [];
         try {
@@ -172,9 +173,14 @@ async function runMonitor(env) {
                 const periodKey = (def.period === 'month' && cycle) ? cycle.anchorDay : getPeriodKey(def.period);
                 for (const [metricKey, meta] of Object.entries(def.metrics)) {
                     try {
+                        const value = metrics[metricKey] || 0;
+                        snapshot.push({ product, metric: metricKey, value, periodKey });
                         await checkProductMetric(
-                            env, acct, product, metricKey,
-                            metrics[metricKey] || 0, meta, periodKey, def.period, notifyLog
+                            env, acct, product, metricKey, value, meta, periodKey, def.period, notifyLog,
+                            async () => {
+                                const again = await FETCHERS[product](token, accountId, cycle);
+                                return again[metricKey] || 0;
+                            }
                         );
                     } catch (e) {
                         console.error(`检查 ${product}/${metricKey} 失败:`, e);
@@ -189,7 +195,10 @@ async function runMonitor(env) {
             count: notifyLog.length,
             attempts: notifyLog,
         } : undefined;
-        await writeStatus(env, new Date().toISOString(), lastNotify);
+        await writeStatus(env, new Date().toISOString(), lastNotify, {
+            at: new Date().toISOString(),
+            values: snapshot,
+        });
     }
 }
 
@@ -197,7 +206,7 @@ async function runMonitor(env) {
  * 通用阈值检查：低于最低阈值不读 KV；仅在跨越新阈值时推送一次并写一次标志位。
  * alert:false 的非计费指标直接跳过。
  */
-async function checkProductMetric(env, acct, product, metricKey, value, meta, periodKey, period, notifyLog) {
+async function checkProductMetric(env, acct, product, metricKey, value, meta, periodKey, period, notifyLog, refetch) {
     if (meta && meta.alert === false) return; // 非计费指标：仅展示，不告警
     const quota = meta?.quota;
     const thresholds = computeThresholds(env, product, metricKey, meta);
@@ -206,6 +215,20 @@ async function checkProductMetric(env, acct, product, metricKey, value, meta, pe
     if (value < thresholds[0]) {
         // 未达到最低阈值，无需读取 KV / 判断去重
         return;
+    }
+
+    // 达到阈值时二次取数复核：避免分析接口瞬时返回异常数值造成假告警
+    if (typeof refetch === 'function') {
+        try {
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+            const confirm = Number(await refetch()) || 0;
+            if (confirm < thresholds[0]) {
+                console.warn(`[监控] ${product}/${metricKey} 数值不稳定（首次 ${value}，复核 ${confirm}），本次不告警`);
+                return;
+            }
+        } catch (e) {
+            console.error('阈值复核取数失败，按首次结果继续:', e);
+        }
     }
 
     const key = `alert:${periodKey}:${acct.accountId}:${product}:${metricKey.toLowerCase()}`;
@@ -224,7 +247,7 @@ async function checkProductMetric(env, acct, product, metricKey, value, meta, pe
     const channels = await sendNotifications(
         env,
         `☁️ CF ${product.toUpperCase()} 用量提醒`,
-        buildContent(acct, product, label, value, meta?.unit, crossed, periodKey)
+        buildContent(acct, product, label, value, meta?.unit, crossed, periodKey, quota)
     );
     // 累计本次运行的发送尝试，供 runMonitor 末尾统一写入状态
     notifyLog.push({
@@ -245,11 +268,12 @@ async function checkProductMetric(env, acct, product, metricKey, value, meta, pe
 }
 
 /** 构造通知正文（Markdown），Server酱 与 Telegram 共用 */
-function buildContent(acct, product, label, value, unit, crossed, periodKey) {
+function buildContent(acct, product, label, value, unit, crossed, periodKey, quota) {
+    const percent = quota ? `（免费额度 ${formatValue(quota, unit)}，占 ${((value / quota) * 100).toFixed(1)}%）` : '';
     return [
         `**账户**：${acct.accountName}`,
         `**产品**：${product.toUpperCase()} · ${label}`,
-        `**当前用量**：${formatValue(value, unit)}`,
+        `**当前用量**：${formatValue(value, unit)}${percent}`,
         `**已触发阈值**：${crossed.map((t) => formatValue(t, unit)).join('、')}`,
         `**统计周期**：${periodKey}`,
     ].join('\n');
@@ -350,13 +374,14 @@ function toBeijingStatus(status) {
  * 持久化运行状态：lastRun（本次运行结束时间，总是更新）；
  * lastNotify（本次触发的发送尝试）。传入 undefined 表示不改变，保留上次需通知时的状态。
  */
-async function writeStatus(env, lastRun, lastNotify) {
+async function writeStatus(env, lastRun, lastNotify, metrics) {
     if (!env.KV_STATE) return;
     try {
         const prev = await readStatus(env);
         const merged = {
             lastRun,
             lastNotify: lastNotify === undefined ? prev.lastNotify : lastNotify,
+            metrics: metrics === undefined ? prev.metrics : metrics,
         };
         await env.KV_STATE.put('monitor:status', JSON.stringify(merged));
     } catch (e) {
